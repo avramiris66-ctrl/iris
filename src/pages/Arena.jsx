@@ -3,11 +3,14 @@ import { api, requestKey } from '../api.js';
 import { Avatar, Empty, Feed, Meter, StatusPill, clock } from '../components/ui.jsx';
 import { getSocket } from '../socket.js';
 
-const ACTIONS = [
+const RECOVERY = [
   { type: 'drink', label: 'Drink water', icon: '💧' },
-  { type: 'eat', label: 'Eat ration', icon: '🍖' },
+  { type: 'eat', label: 'Eat', icon: '🍖' },
   { type: 'rest', label: 'Rest', icon: '🌙' },
 ];
+
+// The 20 separate health buttons: each subtracts exactly its own value.
+export const DAMAGE_VALUES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 
 export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
   const [snapshot, setSnapshot] = useState(null);
@@ -16,7 +19,9 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
   const [busy, setBusy] = useState('');
   const [cooldowns, setCooldowns] = useState({});
   const [now, setNow] = useState(Date.now());
+  const [lastNotice, setLastNotice] = useState(null);
   const versionRef = useRef(-1);
+  const seenNoticeRef = useRef(new Set());
   const playerId = session?.player?.id || null;
 
   /**
@@ -31,11 +36,22 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
     versionRef.current = version;
     setSnapshot(next);
     setError('');
-  }, []);
+
+    const fresh = (next.notifications || []).filter((n) => !seenNoticeRef.current.has(n.id));
+    (next.notifications || []).forEach((n) => seenNoticeRef.current.add(n.id));
+    if (fresh.length > 0) {
+      const notice = fresh[0];
+      setLastNotice(notice);
+      if (notice.kind === 'spoiled' || notice.kind === 'bleeding' || notice.kind === 'gift') {
+        onFlash?.(`${notice.title}: ${notice.body}`);
+      }
+    }
+  }, [onFlash]);
 
   useEffect(() => {
     let cancelled = false;
     versionRef.current = -1;
+    seenNoticeRef.current = new Set();
     setSnapshot(null);
     setCooldowns({});
 
@@ -84,7 +100,7 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
     };
   }, [matchId, apply]);
 
-  const act = async (type, targetParticipantId) => {
+  const act = async (type, targetParticipantId, amount) => {
     if (!playerId) {
       onNeedAuth();
       return;
@@ -94,12 +110,16 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
     try {
       const res = await api(`/matches/${matchId}/action`, {
         method: 'POST',
-        body: { type, targetParticipantId, requestId: key },
+        body: { type, targetParticipantId, amount, requestId: key },
         idempotencyKey: key,
       });
       if (res.snapshot) apply(res.snapshot);
-      const cooldown = Number(snapshot?.config?.actionCooldownSeconds) || 0;
-      if (cooldown > 0) setCooldowns((prev) => ({ ...prev, [type]: Date.now() + cooldown * 1000 }));
+      // Manual health buttons and instant actions are not rate limited, so
+      // repeated presses each subtract their exact value.
+      if (type !== 'damage') {
+        const cooldown = Number(snapshot?.config?.actionCooldownSeconds) || 0;
+        if (cooldown > 0) setCooldowns((prev) => ({ ...prev, [type]: Date.now() + cooldown * 1000 }));
+      }
       onFlash?.(res.duplicate ? 'That action was already applied.' : res.message || 'Done');
     } catch (err) {
       onFlash?.(err.message);
@@ -141,6 +161,7 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
   }
 
   const { match, config, participants, events } = snapshot;
+  const notifications = snapshot.notifications || [];
   const me = participants.find((p) => p.playerId === playerId) || null;
   const canAct = match.status === 'running' && Boolean(me?.alive);
   const targets = participants.filter((p) => p.alive && p.id !== me?.id);
@@ -167,6 +188,20 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
       </div>
 
       {error ? <div className="banner warn">{error}</div> : null}
+
+      {lastNotice ? (
+        <div className={`banner ${lastNotice.kind === 'gift' ? 'good' : lastNotice.kind === 'bleeding' || lastNotice.kind === 'spoiled' ? 'warn' : 'bleed'}`}>
+          <strong>{lastNotice.title}</strong> — {lastNotice.body}
+          <button
+            type="button"
+            className="btn btn-xs"
+            style={{ marginLeft: 10 }}
+            onClick={() => setLastNotice(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
       <div className="grid two">
         <div className="stack">
@@ -195,6 +230,8 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
                     {me.bleeding && me.alive ? (
                       <span className="badge bleed">🩸 {Math.round(me.bleedRate)}/min</span>
                     ) : null}
+                    {me.mildBleeding && me.alive ? <span className="badge bleed">🩸 mild</span> : null}
+                    {me.bleedSuppressed && me.alive ? <span className="badge">bandaged</span> : null}
                     {!me.alive ? <span className="badge out">Out</span> : null}
                   </div>
                   <div className="tiny muted">
@@ -222,6 +259,14 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
                 </div>
               ) : null}
 
+              {me.mildBleeding && me.alive && !me.bleeding ? (
+                <div className="banner bleed" style={{ marginTop: 14 }}>
+                  🩸 Mild bleeding below {config.lowHealthBleedThreshold} health: −{config.lowHealthBleedAmount} hp every{' '}
+                  {config.lowHealthBleedIntervalSeconds}s. It will never take you below {config.bleedHealthFloor} hp — use a
+                  bandage to stop it.
+                </div>
+              ) : null}
+
               {match.status === 'lobby' ? (
                 <div className="banner warn" style={{ marginTop: 14 }}>
                   Waiting in the lobby. Vitals start draining the moment the organizer starts the arena.
@@ -239,7 +284,7 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
               ) : null}
 
               <div className="action-grid" style={{ marginTop: 16 }}>
-                {ACTIONS.map((action) => (
+                {RECOVERY.map((action) => (
                   <button
                     key={action.type}
                     type="button"
@@ -253,17 +298,37 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
                 ))}
                 <button
                   type="button"
-                  className={`btn ${me.bleeding ? 'btn-bleed' : ''}`}
+                  className={`btn ${me.bleeding || me.mildBleeding ? 'btn-bleed' : ''}`}
                   disabled={!canAct || busy === 'bandage' || me.bandages <= 0 || remaining('bandage') > 0}
                   onClick={() => act('bandage')}
                 >
-                  🩹 Bandage ({me.bandages}){remaining('bandage') > 0 ? ` (${remaining('bandage')}s)` : ''}
+                  🩹 USE BANDAGE ({me.bandages})
+                  {remaining('bandage') > 0 ? ` (${remaining('bandage')}s)` : ''}
                 </button>
+              </div>
+
+              <div style={{ marginTop: 18 }}>
+                <div className="tiny muted section-label">Health buttons · each subtracts its exact value</div>
+                <div className="damage-grid">
+                  {DAMAGE_VALUES.map((value) => (
+                    <button
+                      key={value}
+                      type="button"
+                      data-damage={value}
+                      aria-label={`Subtract ${value} health`}
+                      className="btn btn-sm damage-btn"
+                      disabled={!canAct}
+                      onClick={() => act('damage', null, value)}
+                    >
+                      −{value}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {canAct && targets.length > 0 ? (
                 <div style={{ marginTop: 16 }}>
-                  <div className="tiny muted" style={{ marginBottom: 8, letterSpacing: '.1em', textTransform: 'uppercase', fontWeight: 650 }}>
+                  <div className="tiny muted section-label">
                     Attack · {config.attackDamage} damage
                     {remaining('attack') > 0 ? ` · ready in ${remaining('attack')}s` : ''}
                   </div>
@@ -288,7 +353,7 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
                   Rejoin arena
                 </button>
                 <span className="tiny muted">
-                  Actions are validated on the server; the next tick lands in ~{match.tickSeconds}s.
+                  Every vital is simulated on the server; the next tick lands in ~{match.tickSeconds}s.
                 </span>
               </div>
             </div>
@@ -319,6 +384,29 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
         </div>
 
         <div className="stack">
+          <div className="card">
+            <div className="card-head">
+              <h2>Notifications</h2>
+              <span className="pill">{notifications.length}</span>
+            </div>
+            {notifications.length === 0 ? (
+              <Empty>No arena events yet.</Empty>
+            ) : (
+              <div className="notice-list">
+                {notifications.map((notice) => (
+                  <div key={notice.id} className={`notice ${notice.kind}`}>
+                    <div className="notice-title">
+                      {notice.title}
+                      {notice.private ? <span className="badge">private</span> : null}
+                    </div>
+                    <div className="tiny muted">{notice.body}</div>
+                    <div className="notice-time">{new Date(notice.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="card">
             <div className="card-head">
               <h2>Fighters</h2>
@@ -362,13 +450,32 @@ export default function Arena({ matchId, session, onFlash, onNeedAuth }) {
             <div className="card-head">
               <h2>Arena rules</h2>
             </div>
-            <ul className="tiny muted" style={{ paddingLeft: 16, lineHeight: 1.85 }}>
-              <li>Water −{config.hydrationPerMinute}/min · Food −{config.hungerPerMinute}/min · Energy −{config.energyPerMinute}/min</li>
-              <li>Empty water: −{config.thirstDamagePerMinute} hp/min · empty food: −{config.starvationDamagePerMinute} hp/min</li>
-              <li>Bleeding: −{config.bleedDamagePerMinute} hp/min base, each wound adds {config.attackBleedRate} (cap {config.maxBleedRate})</li>
+            <ul className="tiny muted rules-list">
+              <li>
+                Water −{config.hydrationAmount} every {config.hydrationIntervalSeconds}s
+                {config.hydrationEnabled ? '' : ' (off)'} · Food −{config.hungerAmount} every{' '}
+                {config.hungerIntervalSeconds}s{config.hungerEnabled ? '' : ' (off)'} · Energy −
+                {config.energyAmount} every {config.energyIntervalSeconds}s{config.energyEnabled ? '' : ' (off)'}
+              </li>
+              <li>
+                Drink water +{config.waterRestore} · Eat +{config.foodRestore} · Rest +{config.restRestore}
+              </li>
+              <li>
+                Spoiled food: {Math.round(config.spoiledFoodChance * 100)}% chance, −{config.spoiledFoodHealthPenalty} hp
+              </li>
+              <li>
+                Bleeding: −{config.bleedDamagePerMinute} hp/min base, each wound adds {config.attackBleedRate} (cap{' '}
+                {config.maxBleedRate})
+              </li>
+              <li>
+                Mild bleeding below {config.lowHealthBleedThreshold} hp: −{config.lowHealthBleedAmount} every{' '}
+                {config.lowHealthBleedIntervalSeconds}s, never below {config.bleedHealthFloor} hp
+              </li>
               <li>Bandage: stops all bleeding and heals {config.bandageHeal} hp</li>
-              <li>Attacks deal {config.attackDamage} damage with a {Math.round(config.attackBleedChance * 100)}% chance to open a wound</li>
-              <li>Tick every {match.tickSeconds}s, cooldown {config.actionCooldownSeconds}s</li>
+              <li>
+                Rounds: ending a round costs everyone −{config.roundHydrationLoss} water and −{config.roundHungerLoss} food
+              </li>
+              <li>Health never drains on its own — only bleeding and the health buttons touch it</li>
             </ul>
           </div>
         </div>
