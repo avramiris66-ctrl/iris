@@ -4,13 +4,17 @@ import {
   advanceMatch,
   createMatch,
   eliminateParticipant,
+  endRound,
   getSnapshot,
   joinMatch,
   kickParticipant,
   leaveMatch,
   listMatches,
+  listNotifications,
   performAction,
   resetMatch,
+  sendArenaEvent,
+  sendSponsorGift,
   setMatchStatus,
   updateMatchConfig,
   ArenaError,
@@ -215,9 +219,18 @@ export function createApi({ db, organizerPasscode, broadcast }) {
   });
 
   router.get('/matches/:id', (req, res) => {
-    const snapshot = getSnapshot(db, req.params.id);
+    // Notifications are scoped: a player only ever sees global ones plus their own.
+    const session = sessionFor(bearer(req));
+    const viewer = session && session.kind === 'player' ? session.subjectId : null;
+    const snapshot = getSnapshot(db, req.params.id, viewer);
     if (!snapshot) return res.status(404).json({ error: 'Arena not found' });
     res.json(snapshot);
+  });
+
+  router.get('/matches/:id/notifications', (req, res) => {
+    const session = sessionFor(bearer(req));
+    const viewer = session && session.kind === 'player' ? session.subjectId : null;
+    res.json({ notifications: listNotifications(db, req.params.id, viewer) });
   });
 
   router.post('/matches/join', requirePlayer, (req, res) => {
@@ -245,6 +258,7 @@ export function createApi({ db, organizerPasscode, broadcast }) {
       const playerId = req.session.subjectId;
       const type = String(req.body?.type || '');
       const targetParticipantId = req.body?.targetParticipantId || null;
+      const amount = req.body?.amount ?? null;
       const rawKey = String(req.get('idempotency-key') || req.body?.requestId || '').slice(0, 120);
       const scope = rawKey ? `${matchId}:${playerId}:${rawKey}` : null;
 
@@ -261,6 +275,8 @@ export function createApi({ db, organizerPasscode, broadcast }) {
       // Effect guard: an identical intent that already landed moments ago is a
       // repeated tap (flaky network, double click) and must not apply twice.
       if (['drink', 'eat', 'rest', 'bandage', 'attack'].includes(type)) {
+        // NOTE: 'damage' is deliberately excluded - each of the 20 health buttons
+        // must subtract its exact value even when pressed repeatedly.
         const recent = db.get(
           `SELECT id FROM events WHERE match_id = ? AND player_id = ? AND type = ? AND created_at > ?
            ORDER BY created_at DESC LIMIT 1`,
@@ -277,7 +293,7 @@ export function createApi({ db, organizerPasscode, broadcast }) {
         }
       }
 
-      const result = performAction(db, { matchId, playerId, type, targetParticipantId });
+      const result = performAction(db, { matchId, playerId, type, targetParticipantId, amount });
       const body = {
         ok: true,
         duplicate: false,
@@ -286,6 +302,8 @@ export function createApi({ db, organizerPasscode, broadcast }) {
         damage: result.damage ?? null,
         causedBleed: result.causedBleed ?? null,
         bandagesLeft: result.bandagesLeft ?? null,
+        spoiled: result.spoiled ?? null,
+        healthPenalty: result.healthPenalty ?? null,
         snapshot: result.snapshot,
       };
       if (scope) {
@@ -336,6 +354,79 @@ export function createApi({ db, organizerPasscode, broadcast }) {
     advanceMatch(db, req.params.id, Date.now());
     broadcast(req.params.id);
     res.json(getSnapshot(db, req.params.id));
+  });
+
+  // Organizer-only: close the current round for everybody, exactly once.
+  router.post('/matches/:id/rounds/end', requireOrganizer, (req, res, next) => {
+    try {
+      const matchId = req.params.id;
+      const rawKey = String(req.get('idempotency-key') || req.body?.requestId || '').slice(0, 120);
+      const scope = rawKey ? `round:${matchId}:${rawKey}` : null;
+      if (scope) {
+        const seen = db.get('SELECT payload FROM idempotency WHERE key = ?', [scope]);
+        if (seen) {
+          res.set('X-Idempotent-Replay', 'true');
+          return res.json({ ...JSON.parse(seen.payload), duplicate: true, snapshot: getSnapshot(db, matchId) });
+        }
+      }
+      const result = endRound(db, { matchId, expectedRound: req.body?.round ?? null });
+      const body = {
+        ok: true,
+        duplicate: false,
+        skipped: Boolean(result.skipped),
+        round: result.round,
+        closedRound: result.closedRound ?? null,
+        affected: result.affected ?? 0,
+        snapshot: result.snapshot,
+      };
+      if (scope && !result.skipped) {
+        const { snapshot, ...rest } = body;
+        db.run('INSERT OR REPLACE INTO idempotency (key, match_id, status, payload, created_at) VALUES (?, ?, ?, ?, ?)', [
+          scope,
+          matchId,
+          200,
+          JSON.stringify(rest),
+          Date.now(),
+        ]);
+      }
+      broadcast(matchId);
+      return res.json(body);
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  // Organizer-only: broadcast an arena event to every player.
+  router.post('/matches/:id/events', requireOrganizer, (req, res, next) => {
+    try {
+      const snapshot = sendArenaEvent(db, {
+        matchId: req.params.id,
+        title: req.body?.title,
+        description: req.body?.description,
+        kind: String(req.body?.kind || 'custom').slice(0, 20),
+      });
+      broadcast(req.params.id);
+      res.status(201).json(snapshot);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // Organizer-only: private sponsor gift to one player (or a random one).
+  router.post('/matches/:id/gifts', requireOrganizer, (req, res, next) => {
+    try {
+      const result = sendSponsorGift(db, {
+        matchId: req.params.id,
+        participantId: req.body?.participantId || null,
+        random: Boolean(req.body?.random),
+        message: req.body?.message,
+        amounts: req.body?.amounts || {},
+      });
+      broadcast(req.params.id);
+      res.status(201).json(result);
+    } catch (error) {
+      next(error);
+    }
   });
 
   router.post('/matches/:id/participants/:pid/adjust', requireOrganizer, (req, res) => {
