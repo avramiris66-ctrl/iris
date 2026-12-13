@@ -105,7 +105,7 @@ test('attacks open a bleed that keeps damaging health over time', async () => {
   }, Date.now());
 
   const hit = participant(db, matchId, 'player_rook');
-  assert.equal(hit.bleeding, 1, 'attack must open a bleeding wound');
+  assert.equal(hit.bleeding, true, 'attack must open a bleeding wound');
   assert.ok(hit.bleedRate >= 4, `wound bleed rate ${hit.bleedRate}`);
 
   const healthAfterHit = hit.health;
@@ -114,7 +114,7 @@ test('attacks open a bleed that keeps damaging health over time', async () => {
 
   const lost = healthAfterHit - later.health;
   assert.ok(lost >= 12, `bleeding must drain health, lost ${lost}`);
-  assert.equal(later.bleeding, 1, 'bleeding continues until bandaged');
+  assert.equal(later.bleeding, true, 'bleeding continues until bandaged');
   db.close();
 });
 
@@ -124,13 +124,13 @@ test('a bandage stops bleeding, heals and is consumed exactly once', async () =>
 
   performAction(db, { matchId, playerId: 'player_iris', type: 'attack', targetParticipantId: target.id }, Date.now());
   const wounded = participant(db, matchId, 'player_rook');
-  assert.equal(wounded.bleeding, 1);
+  assert.equal(wounded.bleeding, true);
 
   const result = performAction(db, { matchId, playerId: 'player_rook', type: 'bandage' }, Date.now());
   assert.equal(result.bandagesLeft, wounded.bandages - 1);
 
   const healed = participant(db, matchId, 'player_rook');
-  assert.equal(healed.bleeding, 0, 'bandage must stop the bleeding');
+  assert.equal(healed.bleeding, false, 'bandage must stop the bleeding');
   assert.equal(healed.bleedRate, 0, 'wound rate must reset');
   assert.equal(healed.bandages, wounded.bandages - 1, 'exactly one bandage is consumed');
   assert.ok(healed.health > wounded.health, 'bandage heals a little');
@@ -164,7 +164,7 @@ test('action cooldown blocks a second identical intent on the server', async () 
 
   assert.throws(
     () => performAction(db, { matchId, playerId: 'player_iris', type: 'drink' }, at + 500),
-    /cool/i,
+    /recharg/i,
   );
   const twice = participant(db, matchId, 'player_iris');
   assert.equal(twice.hydration, once.hydration, 'blocked action must not change vitals');
@@ -196,7 +196,7 @@ test('API: duplicate submissions and realtime pushes stay consistent', async (t)
     method: 'POST',
     body: { displayName: 'Nova', pin: '1234', avatar: '🐺' },
   });
-  assert.equal(fighter.status, 200, JSON.stringify(fighter.body));
+  assert.equal(fighter.status, 201, JSON.stringify(fighter.body));
   const playerToken = fighter.body.token;
 
   const organizer = await call('/organizer/login', { method: 'POST', body: { passcode: 'test-pass' } });
