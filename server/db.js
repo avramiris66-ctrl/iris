@@ -94,9 +94,49 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS notifications (
+  id TEXT PRIMARY KEY,
+  match_id TEXT NOT NULL,
+  player_id TEXT,
+  participant_id TEXT,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_match ON events (match_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_participants_match ON participants (match_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_match ON notifications (match_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_player ON notifications (match_id, player_id);
 `;
+
+/**
+ * Columns added after the first release. Existing databases are upgraded in
+ * place so no arena, player or result is ever lost on redeploy.
+ */
+const COLUMN_MIGRATIONS = [
+  ['matches', 'last_event_at', 'INTEGER'],
+  ['matches', 'last_gift_at', 'INTEGER'],
+  ['participants', 'round_applied', 'INTEGER NOT NULL DEFAULT 0'],
+  ['participants', 'mild_bleeding', 'INTEGER NOT NULL DEFAULT 0'],
+  ['participants', 'bleed_suppressed', 'INTEGER NOT NULL DEFAULT 0'],
+];
+
+function applyMigrations(store) {
+  for (const [table, column, definition] of COLUMN_MIGRATIONS) {
+    let info = [];
+    try {
+      info = store.all(`PRAGMA table_info(${table})`);
+    } catch {
+      info = [];
+    }
+    if (!info.length) continue;
+    if (!info.some((row) => row.name === column)) {
+      store.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+}
 
 /**
  * Opens (or creates) the arena database.
@@ -183,5 +223,7 @@ export async function openDatabase(file = ':memory:') {
     db.close();
   };
 
-  return { raw: db, all, get, run, tx, flush, close, file, persistent };
+  const store = { raw: db, all, get, run, tx, flush, close, file, persistent };
+  applyMigrations(store);
+  return store;
 }
