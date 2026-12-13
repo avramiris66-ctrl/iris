@@ -1,0 +1,28 @@
+{
+  "name": "the-arena-by-iris",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "THE ARENA by Iris - live multiplayer survival arena with server-authoritative hydration, hunger, energy, bleeding and bandage systems.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1",
+    "sql.js": "^1.12.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^5.4.11"
+  }
+}
