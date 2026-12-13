@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, getOrganizerToken, setToken } from '../api.js';
+import { api, getOrganizerToken, setOrganizerToken } from '../api.js';
 import { Avatar, Empty, StatusPill, clock } from '../components/ui.jsx';
 
 const RULE_FIELDS = [
@@ -49,7 +49,6 @@ export default function Organizer({ onFlash }) {
       const next = data.token || data.session || '';
       if (!next) throw new Error('Organizer session could not be created');
       setOrganizerToken(next);
-      setToken(next);
       setPasscode('');
       onFlash?.('Organizer console unlocked.');
     } catch (err) {
@@ -61,7 +60,6 @@ export default function Organizer({ onFlash }) {
 
   const logout = () => {
     setOrganizerToken('');
-    setToken('');
     setMatches([]);
     setSnapshot(null);
     setSelectedId(null);
@@ -74,7 +72,6 @@ export default function Organizer({ onFlash }) {
       } catch (err) {
         if (err.status === 401 || err.status === 403) {
           setOrganizerToken('');
-          setToken('');
           setError('Organizer session expired — sign in again.');
         }
         throw err;
@@ -265,7 +262,7 @@ export default function Organizer({ onFlash }) {
             </div>
           ) : null}
           <p className="tiny muted" style={{ marginTop: 12 }}>
-            The default passcode is <span className="code-chip">arena</span> — set ORGANIZER_PASSCODE in Settings to change it.
+            The default passcode is <span className="code-chip">iris-arena</span> — set ORGANIZER_PASSCODE in Settings to change it.
           </p>
         </div>
         <a className="btn btn-sm" href="#/" style={{ alignSelf: 'flex-start' }}>
