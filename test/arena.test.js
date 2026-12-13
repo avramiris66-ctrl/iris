@@ -5,9 +5,13 @@ import { openDatabase } from '../server/db.js';
 import {
   advanceMatch,
   createMatch,
+  endRound,
   getSnapshot,
   joinMatch,
+  listNotifications,
   performAction,
+  sendArenaEvent,
+  sendSponsorGift,
   setMatchStatus,
 } from '../server/engine.js';
 import { startServer } from '../server/index.js';
@@ -62,17 +66,19 @@ test('hydration, hunger and energy decrease automatically from server time only'
   db.close();
 });
 
-test('empty reserves start draining health while the player is offline', async () => {
+test('empty reserves never cost health - only the bleeding system damages health', async () => {
   const { db, matchId } = await setup();
-  db.run('UPDATE participants SET hydration = 0, hunger = 0 WHERE match_id = ?', [matchId]);
+  db.run('UPDATE participants SET hydration = 0, hunger = 0, energy = 0 WHERE match_id = ?', [matchId]);
 
+  // A full minute offline with every reserve empty.
   advance(db, matchId, 60_000);
   const after = participant(db, matchId, 'player_iris');
 
-  const lost = 100 - after.health;
-  // thirst 8/min + starvation 6/min
-  assert.ok(lost > 12, `expected thirst+starvation damage, lost ${lost}`);
-  assert.ok(lost < 16, `damage should follow the configured rates, lost ${lost}`);
+  assert.equal(after.hydration, 0, 'hydration bottoms out at 0');
+  assert.equal(after.hunger, 0, 'hunger bottoms out at 0');
+  assert.equal(after.energy, 0, 'energy bottoms out at 0');
+  assert.equal(after.health, 100, 'health must not drop automatically except through bleeding');
+  assert.equal(after.bleeding, false);
   db.close();
 });
 
@@ -280,4 +286,215 @@ test('API: duplicate submissions and realtime pushes stay consistent', async (t)
   const latest = pushed[pushed.length - 1];
   assert.equal(latest.match.id, matchId);
   assert.ok(latest.participants.length >= 1);
+});
+
+test('all twenty health buttons subtract exactly their own value', async () => {
+  const { db, matchId } = await setup();
+  const playerId = 'player_iris';
+
+  for (let amount = 1; amount <= 20; amount += 1) {
+    db.run('UPDATE participants SET health = 100 WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
+    const result = performAction(db, { matchId, playerId, type: 'damage', amount }, Date.now());
+    assert.equal(result.damage, amount, `button -${amount} must deal ${amount}`);
+    const after = participant(db, matchId, playerId);
+    assert.equal(after.health, 100 - amount, `health after -${amount} must be ${100 - amount}`);
+  }
+
+  // Health is clamped at 0 and a lethal hit only removes what is left.
+  db.run('UPDATE participants SET health = 7 WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
+  const lethal = performAction(db, { matchId, playerId, type: 'damage', amount: 20 }, Date.now());
+  const dead = participant(db, matchId, playerId);
+  assert.equal(dead.health, 0, 'health never goes below 0');
+  assert.equal(dead.alive, false, 'reaching 0 eliminates the player');
+  assert.equal(lethal.damage, 7, 'only the remaining health is dealt');
+
+  // Values outside 1..20 are rejected instead of silently applied.
+  db.run('UPDATE participants SET health = 100, alive = 1 WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
+  assert.throws(() => performAction(db, { matchId, playerId, type: 'damage', amount: 21 }, Date.now()), /between 1 and 20/);
+  assert.throws(() => performAction(db, { matchId, playerId, type: 'damage', amount: 0 }, Date.now()), /between 1 and 20/);
+  assert.equal(participant(db, matchId, playerId).health, 100, 'rejected values change nothing');
+  db.close();
+});
+
+test('DRINK WATER, EAT and REST restore only their own statistic', async () => {
+  const { db, matchId } = await setup({ actionCooldownSeconds: 0, spoiledFoodChance: 0 });
+  const playerId = 'player_iris';
+  db.run(
+    'UPDATE participants SET hydration = 30, hunger = 40, energy = 20, health = 100 WHERE match_id = ? AND player_id = ?',
+    [matchId, playerId],
+  );
+
+  performAction(db, { matchId, playerId, type: 'drink' }, Date.now());
+  const drank = participant(db, matchId, playerId);
+  assert.equal(drank.hydration, 52, 'drink adds the configured water restore');
+  assert.equal(drank.hunger, 40, 'drinking does not feed');
+  assert.equal(drank.energy, 20, 'drinking does not restore energy');
+
+  performAction(db, { matchId, playerId, type: 'eat' }, Date.now());
+  const ate = participant(db, matchId, playerId);
+  assert.equal(ate.hunger, 60, 'eating adds the configured food restore');
+  assert.equal(ate.hydration, 52, 'eating does not hydrate');
+
+  performAction(db, { matchId, playerId, type: 'rest' }, Date.now());
+  const rested = participant(db, matchId, playerId);
+  assert.equal(rested.energy, 46, 'rest adds the configured energy restore');
+  assert.equal(rested.health, 100, 'recovery actions never damage health');
+
+  // Restoration is capped at 100.
+  performAction(db, { matchId, playerId, type: 'drink' }, Date.now());
+  performAction(db, { matchId, playerId, type: 'drink' }, Date.now());
+  assert.equal(participant(db, matchId, playerId).hydration, 96, '96 after two more drinks');
+  performAction(db, { matchId, playerId, type: 'drink' }, Date.now());
+  assert.equal(participant(db, matchId, playerId).hydration, 100, 'hydration caps at 100');
+  db.close();
+});
+
+test('automatic reductions honour the organizer switches, amounts and intervals', async () => {
+  const { db, matchId } = await setup({
+    hydrationEnabled: 0,
+    hungerAmount: 6,
+    hungerIntervalSeconds: 120,
+    energyAmount: 2,
+    energyIntervalSeconds: 60,
+  });
+
+  advance(db, matchId, 120_000);
+  const after = participant(db, matchId, 'player_iris');
+
+  assert.equal(after.hydration, 100, 'a disabled statistic must not change');
+  assert.ok(Math.abs(100 - after.hunger - 6) < 0.8, `hunger loss ${100 - after.hunger}`);
+  assert.ok(Math.abs(100 - after.energy - 4) < 0.8, `energy loss ${100 - after.energy}`);
+  assert.equal(after.health, 100, 'reductions alone never damage health');
+  db.close();
+});
+
+test('low health bleeding starts below the threshold, never kills and stops with a bandage', async () => {
+  const { db, matchId } = await setup({
+    lowHealthBleedEnabled: 1,
+    lowHealthBleedThreshold: 50,
+    lowHealthBleedAmount: 3,
+    lowHealthBleedIntervalSeconds: 30,
+    bleedHealthFloor: 5,
+  });
+  const playerId = 'player_iris';
+  db.run('UPDATE participants SET health = 48 WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
+
+  advance(db, matchId, 60_000);
+  const bleeding = participant(db, matchId, playerId);
+  assert.equal(bleeding.mildBleeding, true, 'bleeding activates below the threshold');
+  assert.ok(bleeding.health < 48, `bleeding must drain health, got ${bleeding.health}`);
+  assert.ok(
+    listNotifications(db, matchId, playerId).some((notice) => notice.kind === 'bleeding'),
+    'the player is warned that bleeding started',
+  );
+
+  // Fifteen more minutes offline: the safety floor holds and nobody dies.
+  advance(db, matchId, 15 * 60_000);
+  const drained = participant(db, matchId, playerId);
+  assert.ok(drained.health >= 5, `health must stay at or above the safety floor, got ${drained.health}`);
+  assert.equal(drained.alive, true, 'bleeding must never kill a player');
+
+  const bandaged = performAction(db, { matchId, playerId, type: 'bandage' }, Date.now());
+  const healed = participant(db, matchId, playerId);
+  assert.equal(healed.mildBleeding, false, 'the bandage stops the bleeding');
+  assert.equal(healed.bleeding, false);
+  assert.equal(bandaged.bandagesLeft, drained.bandages - 1, 'exactly one bandage is used');
+  assert.ok(healed.health > drained.health, 'the bandage heals a little');
+
+  const settled = healed.health;
+  advance(db, matchId, 60_000);
+  assert.equal(participant(db, matchId, playerId).health, settled, 'no bleeding damage after bandaging');
+  db.close();
+});
+
+test('END ROUND charges every player exactly once, even when pressed twice', async () => {
+  const { db, matchId } = await setup({ roundHydrationLoss: 10, roundHungerLoss: 7 });
+  const openingRound = getSnapshot(db, matchId).match.round;
+
+  const first = endRound(db, { matchId, expectedRound: openingRound });
+  assert.equal(first.skipped, false, 'the first press closes the round');
+  assert.equal(first.affected, 2, 'every player is charged');
+  const afterFirst = participant(db, matchId, 'player_iris');
+  assert.equal(afterFirst.hydration, 90, 'round costs the configured water');
+  assert.equal(afterFirst.hunger, 93, 'round costs the configured food');
+
+  // A double tap or a retry for the same round is rejected as stale.
+  const second = endRound(db, { matchId, expectedRound: openingRound });
+  assert.equal(second.skipped, true, 'the duplicate press is skipped');
+  const afterSecond = participant(db, matchId, 'player_iris');
+  assert.equal(afterSecond.hydration, 90, 'a duplicate END ROUND must not drain twice');
+  assert.equal(afterSecond.hunger, 93, 'a duplicate END ROUND must not drain twice');
+  assert.equal(getSnapshot(db, matchId).match.round, openingRound + 1, 'the round counter advances once');
+  assert.equal(afterSecond.health, 100, 'ending a round never damages health');
+  db.close();
+});
+
+test('global events reach every player while sponsor gifts stay private', async () => {
+  const { db, matchId } = await setup();
+  const rook = participant(db, matchId, 'player_rook');
+
+  sendArenaEvent(db, {
+    matchId,
+    title: 'Storm incoming',
+    description: 'Shelter now or lose supplies.',
+    kind: 'storm',
+  });
+  for (const playerId of ['player_iris', 'player_rook']) {
+    assert.ok(
+      listNotifications(db, matchId, playerId).some((notice) => notice.title === 'Storm incoming'),
+      `${playerId} receives the global event`,
+    );
+  }
+
+  db.run('UPDATE participants SET health = 50, hydration = 50, hunger = 50, energy = 50 WHERE id = ?', [rook.id]);
+  const gift = sendSponsorGift(db, {
+    matchId,
+    participantId: rook.id,
+    message: 'Take this from a sponsor.',
+    amounts: { health: 5, hydration: 20, hunger: 10, energy: 0 },
+  });
+  assert.equal(gift.participantId, rook.id, 'the chosen player receives the gift');
+
+  const gifted = participant(db, matchId, 'player_rook');
+  const untouched = participant(db, matchId, 'player_iris');
+  assert.equal(gifted.health, 55);
+  assert.equal(gifted.hydration, 70);
+  assert.equal(gifted.hunger, 60);
+  assert.equal(untouched.health, 100, 'the other player receives nothing');
+  assert.equal(untouched.hydration, 100);
+
+  const rookNotices = listNotifications(db, matchId, 'player_rook');
+  assert.ok(rookNotices.some((notice) => notice.kind === 'gift' && notice.private), 'the gift notice is private to the recipient');
+  assert.ok(
+    !listNotifications(db, matchId, 'player_iris').some((notice) => notice.kind === 'gift'),
+    'other players never see the private gift',
+  );
+  db.close();
+});
+
+test('spoiled food applies the configured penalty and warns only that player', async () => {
+  const { db, matchId } = await setup({
+    spoiledFoodChance: 1,
+    spoiledFoodHealthPenalty: 12,
+    foodRestore: 20,
+    spoiledFoodRestoreFactor: 0.5,
+    actionCooldownSeconds: 0,
+  });
+  const playerId = 'player_iris';
+  db.run('UPDATE participants SET hunger = 40, health = 90 WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
+
+  const result = performAction(db, { matchId, playerId, type: 'eat' }, Date.now());
+  assert.equal(result.spoiled, true, 'a 100% spoil chance always spoils');
+  const after = participant(db, matchId, playerId);
+  assert.equal(after.health, 78, 'the configured health penalty is applied');
+  assert.equal(after.hunger, 50, 'spoiled food only restores half');
+  assert.ok(
+    listNotifications(db, matchId, playerId).some((notice) => notice.kind === 'spoiled'),
+    'the player is warned about the spoiled food',
+  );
+  assert.ok(
+    !listNotifications(db, matchId, 'player_rook').some((notice) => notice.kind === 'spoiled'),
+    'the warning is private',
+  );
+  db.close();
 });
