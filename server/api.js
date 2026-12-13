@@ -1,6 +1,7 @@
 import express from 'express';
 import {
   adjustParticipant,
+  advanceMatch,
   createMatch,
   eliminateParticipant,
   getSnapshot,
@@ -247,19 +248,39 @@ export function createApi({ db, organizerPasscode, broadcast }) {
       const rawKey = String(req.get('idempotency-key') || req.body?.requestId || '').slice(0, 120);
       const scope = rawKey ? `${matchId}:${playerId}:${rawKey}` : null;
 
-      // Duplicate submission guard: the same request key can only take effect once.
+      // Duplicate-submit guard: the same request key can only take effect once.
       if (scope) {
         const seen = db.get('SELECT payload FROM idempotency WHERE key = ?', [scope]);
         if (seen) {
           const cached = JSON.parse(seen.payload);
           res.set('X-Idempotent-Replay', 'true');
-          return res.json({ ...cached, snapshot: getSnapshot(db, matchId) });
+          return res.json({ ...cached, duplicate: true, snapshot: getSnapshot(db, matchId) });
+        }
+      }
+
+      // Effect guard: an identical intent that already landed moments ago is a
+      // repeated tap (flaky network, double click) and must not apply twice.
+      if (['drink', 'eat', 'rest', 'bandage', 'attack'].includes(type)) {
+        const recent = db.get(
+          `SELECT id FROM events WHERE match_id = ? AND player_id = ? AND type = ? AND created_at > ?
+           ORDER BY created_at DESC LIMIT 1`,
+          [matchId, playerId, `action:${type}`, Date.now() - 3000],
+        );
+        if (recent) {
+          res.set('X-Duplicate-Intent', 'true');
+          return res.json({
+            ok: true,
+            duplicate: true,
+            message: 'That action was already applied.',
+            snapshot: getSnapshot(db, matchId),
+          });
         }
       }
 
       const result = performAction(db, { matchId, playerId, type, targetParticipantId });
       const body = {
         ok: true,
+        duplicate: false,
         message: result.message,
         targetId: result.targetId ?? null,
         damage: result.damage ?? null,
@@ -312,7 +333,6 @@ export function createApi({ db, organizerPasscode, broadcast }) {
     const snapshot = getSnapshot(db, req.params.id);
     if (!snapshot) return res.status(404).json({ error: 'Arena not found' });
     db.run('UPDATE matches SET last_tick_at = last_tick_at - ? WHERE id = ?', [seconds * 1000, req.params.id]);
-    const { advanceMatch } = engineAdvance;
     advanceMatch(db, req.params.id, Date.now());
     broadcast(req.params.id);
     res.json(getSnapshot(db, req.params.id));
@@ -356,6 +376,3 @@ export function createApi({ db, organizerPasscode, broadcast }) {
 
   return router;
 }
-
-// Imported lazily to keep the route table readable.
-import * as engineAdvance from './engine.js';

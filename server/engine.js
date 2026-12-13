@@ -663,15 +663,18 @@ export function performAction(db, { matchId, playerId, type, targetParticipantId
       const bleeding = causedBleed || target.bleeding ? 1 : 0;
       const eliminated = health <= 0;
 
-      db.run(
-        `UPDATE participants SET health = ?, bleeding = ?, bleed_rate = ?, damage_taken = damage_taken + ?,
-           ${eliminated ? 'alive = 0, eliminated_at = ?, eliminated_cause = ?, survived_ms = survived_ms + 0,' : ''}
-           survived_ms = survived_ms
-         WHERE id = ?`,
-        eliminated
-          ? [health, bleeding, bleedRate, damage, at, 'combat', target.id]
-          : [health, bleeding, bleedRate, damage, target.id],
-      );
+      if (eliminated) {
+        db.run(
+          `UPDATE participants SET health = ?, bleeding = ?, bleed_rate = ?, damage_taken = damage_taken + ?,
+             alive = 0, eliminated_at = ?, eliminated_cause = 'combat' WHERE id = ?`,
+          [health, bleeding, bleedRate, damage, at, target.id],
+        );
+      } else {
+        db.run(
+          'UPDATE participants SET health = ?, bleeding = ?, bleed_rate = ?, damage_taken = damage_taken + ? WHERE id = ?',
+          [health, bleeding, bleedRate, damage, target.id],
+        );
+      }
       db.run('UPDATE participants SET kills = kills + ?, damage_dealt = damage_dealt + ? WHERE id = ?', [
         eliminated ? 1 : 0,
         damage,
