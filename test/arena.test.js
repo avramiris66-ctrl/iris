@@ -300,6 +300,12 @@ test('all twenty health buttons subtract exactly their own value', async () => {
     assert.equal(after.health, 100 - amount, `health after -${amount} must be ${100 - amount}`);
   }
 
+  // Values outside 1..20 are rejected instead of silently applied.
+  db.run('UPDATE participants SET health = 100, alive = 1 WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
+  assert.throws(() => performAction(db, { matchId, playerId, type: 'damage', amount: 21 }, Date.now()), /between 1 and 20/);
+  assert.throws(() => performAction(db, { matchId, playerId, type: 'damage', amount: 0 }, Date.now()), /between 1 and 20/);
+  assert.equal(participant(db, matchId, playerId).health, 100, 'rejected values change nothing');
+
   // Health is clamped at 0 and a lethal hit only removes what is left.
   db.run('UPDATE participants SET health = 7 WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
   const lethal = performAction(db, { matchId, playerId, type: 'damage', amount: 20 }, Date.now());
@@ -307,12 +313,6 @@ test('all twenty health buttons subtract exactly their own value', async () => {
   assert.equal(dead.health, 0, 'health never goes below 0');
   assert.equal(dead.alive, false, 'reaching 0 eliminates the player');
   assert.equal(lethal.damage, 7, 'only the remaining health is dealt');
-
-  // Values outside 1..20 are rejected instead of silently applied.
-  db.run('UPDATE participants SET health = 100, alive = 1 WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
-  assert.throws(() => performAction(db, { matchId, playerId, type: 'damage', amount: 21 }, Date.now()), /between 1 and 20/);
-  assert.throws(() => performAction(db, { matchId, playerId, type: 'damage', amount: 0 }, Date.now()), /between 1 and 20/);
-  assert.equal(participant(db, matchId, playerId).health, 100, 'rejected values change nothing');
   db.close();
 });
 
