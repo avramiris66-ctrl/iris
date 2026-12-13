@@ -116,7 +116,8 @@ export function computeTick(state, config) {
     causes.push('exhaustion');
   }
   if (state.bleeding && state.bleed_rate > 0) {
-    damage += state.bleed_rate * dtMin;
+    // Base bleeding damage plus the stacked wound rate, both per minute.
+    damage += (config.bleedDamagePerMinute + state.bleed_rate) * dtMin;
     causes.push('bleeding');
   }
 
