@@ -5,6 +5,7 @@ import { openDatabase } from '../server/db.js';
 import {
   advanceMatch,
   createMatch,
+  eliminateParticipant,
   endRound,
   getSnapshot,
   joinMatch,
@@ -313,6 +314,27 @@ test('all twenty health buttons subtract exactly their own value', async () => {
   assert.equal(dead.health, 0, 'health never goes below 0');
   assert.equal(dead.alive, false, 'reaching 0 eliminates the player');
   assert.equal(lethal.damage, 7, 'only the remaining health is dealt');
+  db.close();
+});
+
+test('feed events name the fighter instead of leaking "undefined"', async () => {
+  const { db, matchId } = await setup({ actionCooldownSeconds: 0, spoiledFoodChance: 0 });
+  const playerId = 'player_iris';
+  performAction(db, { matchId, playerId, type: 'damage', amount: 7 }, Date.now());
+  performAction(db, { matchId, playerId, type: 'drink' }, Date.now());
+
+  const feed = () => db.all('SELECT message FROM events WHERE match_id = ?', [matchId]).map((row) => row.message);
+  const damageLine = feed().find((line) => line.includes('takes 7 damage'));
+  assert.ok(damageLine, 'the damage hit is recorded in the feed');
+  assert.ok(damageLine.startsWith('Iris '), `damage feed line must name the fighter: ${damageLine}`);
+
+  // Elimination and winner lines must carry real names as well.
+  const row = participant(db, matchId, playerId);
+  eliminateParticipant(db, { matchId, participantId: row.id, cause: 'test' });
+  const lines = feed();
+  assert.ok(lines.some((line) => line.startsWith('Iris is eliminated')), 'elimination line names the fighter');
+  assert.ok(lines.some((line) => line.startsWith('Rook wins the arena')), 'winner line names the fighter');
+  for (const line of lines) assert.ok(!line.includes('undefined'), `feed line leaked undefined: ${line}`);
   db.close();
 });
 
