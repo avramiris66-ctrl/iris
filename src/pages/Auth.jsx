@@ -126,9 +126,10 @@ export default function Auth({ onAuthed, onOrganizer }) {
         </div>
         <ul className="tiny muted" style={{ paddingLeft: 18, lineHeight: 1.9 }}>
           <li>Hydration, hunger and energy drop automatically, every minute, on the server.</li>
-          <li>Empty reserves start damaging your health — thirst first, then starvation, then exhaustion.</li>
+          <li>Health never drops on its own — only bleeding and the organizer's health buttons cost health.</li>
+          <li>Below 50 health a mild bleed starts; it slows at a safety floor and can never kill you.</li>
           <li>Attacks can open bleeding wounds that keep draining health until you bandage them.</li>
-          <li>You start with a couple of bandages. Use them well, or bleed out with a full inventory.</li>
+          <li>You start with a couple of bandages. USE BANDAGE stops the bleeding and heals a little.</li>
           <li>Close the app, come back later: the arena kept running without you.</li>
         </ul>
         <div className="hr" />
