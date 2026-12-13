@@ -326,7 +326,12 @@ export function requireMatch(db, matchId) {
 }
 
 export function requireParticipant(db, matchId, playerId) {
-  const row = db.get('SELECT * FROM participants WHERE match_id = ? AND player_id = ?', [matchId, playerId]);
+  const row = db.get(
+    `SELECT p.*, pl.display_name, pl.handle, pl.avatar
+     FROM participants p JOIN players pl ON pl.id = p.player_id
+     WHERE p.match_id = ? AND p.player_id = ?`,
+    [matchId, playerId],
+  );
   if (!row) throw new ArenaError('You are not in this arena', 403);
   return row;
 }
@@ -629,7 +634,11 @@ export function kickParticipant(db, { matchId, participantId } = {}) {
 
 export function eliminateParticipant(db, { matchId, participantId, cause = 'organizer' } = {}) {
   requireMatch(db, matchId);
-  const participant = db.get('SELECT * FROM participants WHERE id = ? AND match_id = ?', [participantId, matchId]);
+  const participant = db.get(
+    `SELECT p.*, pl.display_name FROM participants p JOIN players pl ON pl.id = p.player_id
+     WHERE p.id = ? AND p.match_id = ?`,
+    [participantId, matchId],
+  );
   if (!participant) throw new ArenaError('Participant not found', 404);
   if (!participant.alive) return getSnapshot(db, matchId);
   const at = Date.now();
@@ -664,7 +673,11 @@ export function eliminateParticipant(db, { matchId, participantId, cause = 'orga
 
 export function adjustParticipant(db, { matchId, participantId, field, value, mode = 'set' } = {}) {
   requireMatch(db, matchId);
-  const participant = db.get('SELECT * FROM participants WHERE id = ? AND match_id = ?', [participantId, matchId]);
+  const participant = db.get(
+    `SELECT p.*, pl.display_name FROM participants p JOIN players pl ON pl.id = p.player_id
+     WHERE p.id = ? AND p.match_id = ?`,
+    [participantId, matchId],
+  );
   if (!participant) throw new ArenaError('Participant not found', 404);
   const match = db.get('SELECT config FROM matches WHERE id = ?', [matchId]);
   const config = parseConfig(match.config);
@@ -710,7 +723,11 @@ export function adjustParticipant(db, { matchId, participantId, field, value, mo
 function finishIfDecided(db, matchId, at) {
   const match = db.get('SELECT * FROM matches WHERE id = ?', [matchId]);
   if (!match || match.status !== 'running') return;
-  const alive = db.all('SELECT * FROM participants WHERE match_id = ? AND alive = 1', [matchId]);
+  const alive = db.all(
+    `SELECT p.*, pl.display_name FROM participants p JOIN players pl ON pl.id = p.player_id
+     WHERE p.match_id = ? AND p.alive = 1`,
+    [matchId],
+  );
   const total = db.get('SELECT COUNT(*) AS total FROM participants WHERE match_id = ?', [matchId]);
   if ((total?.total || 0) === 0 || alive.length > 1) return;
   const winner = alive[0] || null;
@@ -907,7 +924,11 @@ export function advanceMatch(db, matchId, now = Date.now()) {
   const steps = Math.min(MAX_CATCHUP_STEPS, Math.floor(elapsed / tickMs));
   if (steps <= 0) return null;
 
-  const rows = db.all('SELECT * FROM participants WHERE match_id = ?', [matchId]);
+  const rows = db.all(
+    `SELECT p.*, pl.display_name FROM participants p JOIN players pl ON pl.id = p.player_id
+     WHERE p.match_id = ?`,
+    [matchId],
+  );
   const events = [];
   const notices = [];
   let changed = false;
@@ -1166,7 +1187,11 @@ export function performAction(db, { matchId, playerId, type, targetParticipantId
       }
     } else if (type === 'attack') {
       if (!targetParticipantId) throw new ArenaError('Choose a target', 400);
-      const target = db.get('SELECT * FROM participants WHERE id = ? AND match_id = ?', [targetParticipantId, matchId]);
+      const target = db.get(
+        `SELECT p.*, pl.display_name FROM participants p JOIN players pl ON pl.id = p.player_id
+         WHERE p.id = ? AND p.match_id = ?`,
+        [targetParticipantId, matchId],
+      );
       if (!target || !target.alive) throw new ArenaError('That fighter is not available', 404);
       if (target.id === actor.id) throw new ArenaError('You cannot attack yourself', 400);
       targetId = target.id;
